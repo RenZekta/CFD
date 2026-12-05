@@ -22,17 +22,22 @@ Env overrides:
   CFD_WORKER_EXIT_DELAY  seconds to linger after the queue empties (default 5)
   CFD_TERMINAL           Linux only: command used to open the worker window
   CFD_WORKER_MODE        window | background | inline (default: window)
+  CFD_ROUTE              auto | off | direct | <proxy url> (default: auto)
+  CFD_PROBE_BYTES        bytes pulled per route when measuring (default 4 MiB)
+  CFD_PROBE_TIMEOUT      seconds a single route probe may take (default 15)
 """
 
 from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 SEP = "=" * 51
 BAR = "-" * 51
@@ -130,6 +135,408 @@ def url_to_curl(command: str) -> str:
     return 'curl -fL -C - -O "{0}"'.format(url)
 
 
+# ---------------------------------------------------------------------------
+# Which file a command fetches
+# ---------------------------------------------------------------------------
+# The route probe below needs a concrete URL to measure, and only some of the
+# commands cfd accepts carry one: a pasted URL does, `hf download` spells its
+# target in two different ways, and a whole-repo download has no single file
+# at all - that last case simply skips the probe.
+
+HF_VALUE_FLAGS = frozenset((
+    "--local-dir", "--revision", "-r", "--include", "--include-glob",
+    "--exclude", "--repo-type", "--cache-dir", "--token", "--etag-timeout",
+    "--local-dir-use-symlinks", "--format",
+))
+
+
+def hf_positionals(command: str) -> list[str]:
+    """The non-option words of an `hf download` command: the repository and
+    any hf:// path. Flags and the values they take are skipped, so a
+    `--local-dir .` or a `--revision v2` is never read as a repo name.
+
+    shlex runs in POSIX mode on both platforms: only URLs and repo slugs are
+    read back out of the result, and neither carries the quoting that would
+    make a Windows line parse differently."""
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:
+        tokens = command.split()
+    out: list[str] = []
+    skip = False
+    for token in tokens:
+        if skip:
+            skip = False
+            continue
+        if token.startswith("-"):
+            if "=" not in token and token.lower() in HF_VALUE_FLAGS:
+                skip = True
+            continue
+        out.append(token)
+    return out
+
+
+def hf_revision(command: str) -> str:
+    match = re.search(r"(?:--revision|-r)(?:=|\s+)\"?([^\s\"]+)", command)
+    return match.group(1) if match else "main"
+
+
+def resolve_url(kind: str, repo: str, leaf: str, command: str) -> str:
+    """`org/repo[/dir]` plus `file.gguf` as the URL a browser would
+    download: exactly the path the website's own download button uses, which
+    is the only path with a speed worth measuring."""
+    return "https://huggingface.co/{0}{1}/resolve/{2}/{3}".format(
+        kind, repo.strip("/"), hf_revision(command), leaf.strip("/"))
+
+
+def hf_kind(command: str) -> str:
+    match = re.search(r"--repo-type(?:=|\s+)\"?(\w+)", command, re.IGNORECASE)
+    if not match:
+        return ""
+    kind = match.group(1).lower()
+    if kind.startswith("dataset"):
+        return "datasets/"
+    if kind.startswith("space"):
+        return "spaces/"
+    return ""
+
+
+def hf_download_url(command: str) -> str:
+    """The one file an `hf download` command fetches, as a plain URL, or ""
+    when it names none (a repo-wide download, or an --include glob that could
+    match anything)."""
+    positionals = hf_positionals(command)
+
+    # The single-path form the website copies: hf download hf://org/repo/dir/file.gguf
+    for token in positionals:
+        if not token.lower().startswith("hf://"):
+            continue
+        parts = [p for p in token[5:].strip("/").split("/") if p]
+        if "*" in token or not parts:
+            return ""
+        kind = ""
+        if parts[0].lower() in ("datasets", "spaces"):
+            kind = parts[0].lower() + "/"
+            parts = parts[1:]
+        if len(parts) < 3:      # a repo with no file in it
+            return ""
+        # Only the first two segments name the repository; whatever follows
+        # belongs to the path inside it.
+        return resolve_url(kind, "/".join(parts[:2]), "/".join(parts[2:]), command)
+
+    # The repo plus filter form: hf download org/repo --include "dir/file.gguf".
+    # The grammar is fixed, so the repository is the word right after
+    # `download`; the "/" scan is only there for a command typed without the
+    # `hf download` prefix being pasted as-is.
+    repo = ""
+    for index, token in enumerate(positionals):
+        if index and positionals[index - 1].lower() == "download":
+            repo = token
+            break
+    if not repo:
+        for token in positionals:
+            if token.lower() not in ("hf", "download") and "/" in token:
+                repo = token
+                break
+    if repo.lower().startswith("hf://"):
+        return ""
+    match = re.search(
+        r"--include(?:-glob)?(?:=|\s+)\"([^\"]+)\"|--include(?:-glob)?(?:=|\s+)(\S+)",
+        command)
+    if not repo or not match:
+        return ""
+    leaf = (match.group(1) or match.group(2)).strip()
+    if "*" in leaf or "?" in leaf:
+        return ""
+    return resolve_url(hf_kind(command), repo, leaf, command)
+
+
+def target_url(command: str) -> str:
+    """What to measure a route against: the file this command downloads, as
+    a plain URL. "" means there is nothing to measure, and cfd runs the
+    command on whatever the environment already says."""
+    for token in command.split():
+        piece = token.strip("\"'")
+        if piece.lower().startswith(("http://", "https://")):
+            return piece
+    if looks_like_hf(command):
+        return hf_download_url(command)
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Route selection: which network path gets the bytes here fastest
+# ---------------------------------------------------------------------------
+# A machine commonly carries a proxy setting that curl cannot use at all - a
+# bare `socks://` means SOCKS4 to curl, so a SOCKS5-only listener resets the
+# connection before a byte of the model arrives - or one that works but is
+# several times slower than going direct. Rather than trust whatever the
+# shell happened to export, the worker measures the routes it can see against
+# the file it is about to download and keeps the fastest.
+#
+# A route is applied when a command runs, never when it is queued: queue
+# lines stay one stable identity, and `cfd status` still shows what the user
+# pasted.
+
+PROXY_ENV_VARS = ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
+                  "HTTP_PROXY", "http_proxy")
+# Everything a route has to take over, including the variables only other
+# tools read: a leftover NO_PROXY would quietly undo a chosen proxy.
+ROUTE_ENV_VARS = PROXY_ENV_VARS + ("FTP_PROXY", "ftp_proxy", "NO_PROXY", "no_proxy")
+
+DEFAULT_PROBE_BYTES = 4 * 1024 * 1024
+DEFAULT_PROBE_TIMEOUT = 15
+DEFAULT_CONNECT_TIMEOUT = 6
+MAX_ROUTES = 5
+
+# host -> the route measured for it, so a split model is measured once and
+# every shard after it reuses the answer. None means "no route beat the
+# environment as handed to us", which is a legitimate answer to keep.
+routes: dict[str, dict | None] = {}
+
+# host -> labels that were measured good and then delivered nothing. A route
+# curl can use is not necessarily one huggingface_hub can (a SOCKS proxy
+# needs PySocks installed for it), so a route that fails is eliminated rather
+# than trusted again by the next measurement.
+route_failures: dict[str, set[str]] = {}
+
+
+def int_env(name: str, fallback: int) -> int:
+    """One of the CFD_* numbers above, or the default when it is unset,
+    blank or nonsense."""
+    try:
+        return max(1, int(os.environ.get(name, "") or fallback))
+    except ValueError:
+        return fallback
+
+
+def shell_quote(value: str) -> str:
+    """Quote one argument for the shell the command is handed to. A POSIX
+    shell wants single quotes around a proxy URL; cmd.exe only understands
+    double ones."""
+    return '"{0}"'.format(value) if os.name == "nt" else "'{0}'".format(value)
+
+
+def route_env(proxy: str | None) -> dict:
+    """The environment to hand one download. Every proxy variable this
+    process was born with goes first: a half-overridden mix is exactly how a
+    download ends up on a route nobody chose."""
+    env = os.environ.copy()
+    for name in ROUTE_ENV_VARS:
+        env.pop(name, None)
+    if proxy:
+        for name in PROXY_ENV_VARS:
+            env[name] = proxy
+    else:
+        env["NO_PROXY"] = "*"
+        env["no_proxy"] = "*"
+    return env
+
+
+def direct_route() -> dict:
+    return {"label": "direct", "env": route_env(None), "curl_args": ["--noproxy", "*"]}
+
+
+def proxy_variants(value: str) -> list[str]:
+    """This proxy URL, plus the spelling curl is more likely to accept.
+
+    `socks://` asks curl for SOCKS4 and `socks5://` asks curl to look the
+    host up itself; a local VPN proxy usually wants SOCKS5 with the proxy
+    doing the DNS, which is the `h` suffix. Repairing the scheme is what
+    turns a broken export into a usable route instead of a dead one.
+    """
+    out = [value]
+    for prefix in ("socks4a://", "socks4h://", "socks4://", "socks5://", "socks://"):
+        if value.lower().startswith(prefix):
+            repaired = "socks5h://" + value[len(prefix):]
+            if repaired.lower() != value.lower():
+                out.append(repaired)
+            break
+    return out
+
+
+def route_candidates() -> list[dict]:
+    """The direct route plus every proxy this process was told about.
+
+    A value carrying a quote is dropped: it cannot be quoted safely into the
+    command line a shell is about to parse.
+    """
+    out = [direct_route()]
+    seen = set()
+    for name in PROXY_ENV_VARS:
+        value = os.environ.get(name, "").strip()
+        if not value or '"' in value or "'" in value:
+            continue
+        for variant in proxy_variants(value):
+            if variant.lower() in seen:
+                continue
+            seen.add(variant.lower())
+            out.append({"label": variant, "env": route_env(variant),
+                        "curl_args": ["--proxy", variant]})
+    return out[:MAX_ROUTES]
+
+
+def curl_flags(route: dict) -> str:
+    """The route as command-line flags. curl lets a flag beat an environment
+    variable, which is precisely the override this feature needs."""
+    return " ".join(shell_quote(arg) for arg in route["curl_args"])
+
+
+def probe_rate(url: str, route: dict) -> float:
+    """Bytes per second this route can pull from `url`, 0.0 if it cannot
+    deliver a single byte.
+
+    A short ranged GET is enough: what differs between routes is the
+    connection and the pipe behind it, not the file. The clock is ours, so a
+    route that has to pay for a slow handshake or an extra redirect is
+    measured as paying for it.
+    """
+    probe_bytes = int_env("CFD_PROBE_BYTES", DEFAULT_PROBE_BYTES)
+    timeout = int_env("CFD_PROBE_TIMEOUT", DEFAULT_PROBE_TIMEOUT)
+    argv = ["curl", "-fsSL", "-o", os.devnull,
+            "--connect-timeout", str(DEFAULT_CONNECT_TIMEOUT),
+            "--max-time", str(timeout),
+            "-r", "0-{0}".format(probe_bytes - 1),
+            "-w", "%{size_download} %{speed_download}"]
+    argv += route["curl_args"]
+    argv.append(url)
+    started = time.time()
+    try:
+        done = subprocess.run(argv, env=route["env"], capture_output=True,
+                              text=True, timeout=timeout + 15)
+    except (subprocess.TimeoutExpired, OSError):
+        return 0.0
+    try:
+        got = float(done.stdout.split()[0])
+    except (ValueError, IndexError):
+        return 0.0
+    if got <= 0:
+        return 0.0
+    return got / max(time.time() - started, 0.001)
+
+
+def human_rate(bytes_per_second: float) -> str:
+    if bytes_per_second >= 1024 ** 2:
+        return "{0:.1f} MB/s".format(bytes_per_second / 1024 ** 2)
+    if bytes_per_second >= 1024:
+        return "{0:.0f} KB/s".format(bytes_per_second / 1024)
+    return "{0:.0f} B/s".format(bytes_per_second)
+
+
+def host_of(url: str) -> str:
+    return urlparse(url).netloc.lower()
+
+
+def measure_routes(url: str) -> dict | None:
+    """The fastest route to this URL, or None when there was nothing worth
+    comparing and the command should just run as the environment has it."""
+    forced = os.environ.get("CFD_ROUTE", "auto").strip()
+    key = host_of(url)
+    failed = route_failures.get(key, set())
+    low = forced.lower()
+
+    forced_route = None
+    if low in ("off", "none", "env", "environment"):
+        return None
+    if low in ("", "auto"):
+        pass
+    elif low in ("direct", "noproxy", "none-proxy"):
+        forced_route = direct_route()
+    else:
+        forced_route = {"label": forced, "env": route_env(forced),
+                        "curl_args": ["--proxy", forced]}
+    if forced_route is not None:
+        if forced_route["label"].lower() in failed:
+            # A route the user insisted on has already failed here once, and
+            # insisting again cannot make it work. Fall back to measuring.
+            print("[CFD] The forced route {0} already failed for {1}."
+                  " Measuring the rest.".format(forced_route["label"], key))
+        else:
+            return forced_route
+
+    candidates = [r for r in route_candidates() if r["label"].lower() not in failed]
+    if len(candidates) < 2:
+        return None
+
+    print("[CFD] Measuring download routes to {0} ...".format(key))
+    if failed:
+        print("[CFD]   Skipping: {0}".format(", ".join(sorted(failed))))
+    scored = [(probe_rate(url, route), route) for route in candidates]
+
+    if not any(rate > 0 for rate, _ in scored):
+        print("[CFD] No route reached the file. Continuing with the settings"
+              " this folder was started with.")
+        return None
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    for rate, route in scored:
+        print("[CFD]   {0:<32} {1}".format(
+            route["label"], human_rate(rate) if rate > 0 else "unreachable"))
+    print("[CFD] Fastest: {0} at {1}.".format(
+        scored[0][1]["label"], human_rate(scored[0][0])))
+    return scored[0][1]
+
+
+def route_for(command: str) -> dict | None:
+    """The route to run this command on, measured once per host and then
+    reused while it holds up."""
+    url = target_url(command)
+    if not url:
+        return None
+    key = host_of(url)
+    if key in routes:
+        if routes[key]:
+            print("[CFD] Route: {0} (measured earlier for this host)".format(
+                routes[key]["label"]))
+        return routes[key]
+    routes[key] = measure_routes(url)
+    return routes[key]
+
+
+def drop_route(command: str) -> None:
+    """Forget the route used for this command, so the next attempt measures
+    again with that one eliminated.
+
+    Called when an attempt came back non-zero having written nothing new:
+    a route that produced no bytes is a route that stopped working, or one
+    the tool in front of it cannot use."""
+    url = target_url(command)
+    if not url:
+        return
+    key = host_of(url)
+    route = routes.get(key)
+    if not route:
+        return
+    route_failures.setdefault(key, set()).add(route["label"].lower())
+    print("[CFD] The {0} route delivered nothing. Eliminating it and"
+          " re-measuring before the next attempt.".format(route["label"]))
+    del routes[key]
+
+
+def run_command(command: str, wdir: str, route: dict | None = None) -> int:
+    """Run one download attempt and return its exit code.
+
+    The command goes through the platform shell because cfd accepts
+    whatever the user pastes - the same contract the batch version had.
+
+    The chosen route is applied to this run only, twice over: as curl flags,
+    which beat the environment, and as the child's environment, because
+    `hf download` has no proxy flags of its own and follows the variables
+    instead.
+    """
+    if looks_like_hf(command):
+        command = command + ' --local-dir "{0}"'.format(wdir)
+    if route and command.strip().lower().startswith("curl"):
+        command = command + " " + curl_flags(route)
+    try:
+        return subprocess.run(command, shell=True,
+                              env=route["env"] if route else None).returncode
+    except OSError as exc:
+        print("[CFD] Could not run command: {0}".format(exc))
+        return 1
+
+
+
 def other_shards(command: str) -> list[str]:
     """The commands for shards 2..N when `command` downloads shard 1 of a
     split model, so adding the first shard queues the whole model. Any other
@@ -171,21 +578,6 @@ def pending_commands(wdir: str) -> dict[str, str]:
     for line in read_lines(queue) + read_lines(lock)[1:]:
         found.setdefault(command_key(line), "in the queue")
     return found
-
-
-def run_command(command: str, wdir: str) -> int:
-    """Run one download attempt and return its exit code.
-
-    The command goes through the platform shell because cfd accepts
-    whatever the user pastes - the same contract the batch version had.
-    """
-    if looks_like_hf(command):
-        command = command + ' --local-dir "{0}"'.format(wdir)
-    try:
-        return subprocess.run(command, shell=True).returncode
-    except OSError as exc:
-        print("[CFD] Could not run command: {0}".format(exc))
-        return 1
 
 
 # ---------------------------------------------------------------------------
@@ -275,7 +667,9 @@ def check_progress(state: dict) -> None:
 
 
 def attempt_once(state: dict) -> int:
-    state["attempt_exit"] = run_command(state["next_cmd"], state["wdir"])
+    route = route_for(state["next_cmd"])
+    state["route_label"] = route["label"] if route else "environment"
+    state["attempt_exit"] = run_command(state["next_cmd"], state["wdir"], route)
     check_progress(state)
     return state["attempt_exit"]
 
@@ -471,6 +865,7 @@ def worker_loop(wdir: str) -> None:
             "attempt_progress": False,
             "attempt_target": "folder",
             "attempt_exit": 1,
+            "route_label": "",
         }
         check_progress(state)
 
@@ -479,6 +874,8 @@ def worker_loop(wdir: str) -> None:
         if not errored:
             if attempt_once(state) == 0:
                 initial_ok = True
+            elif not state["attempt_progress"]:
+                drop_route(state["next_cmd"])
 
         if initial_ok:
             finish_item(wdir, current, next_cmd)
@@ -504,6 +901,11 @@ def worker_loop(wdir: str) -> None:
                 errored = False
                 print("[CFD] {0} grew since the last attempt - retry counters reset.".format(
                     state["attempt_target"]))
+            else:
+                # An attempt that failed without writing anything is a route
+                # problem until proven otherwise: eliminate the route it used
+                # and let the next attempt measure the rest.
+                drop_route(state["next_cmd"])
 
         if state["attempt_exit"] == 0:
             finish_item(wdir, current, next_cmd)

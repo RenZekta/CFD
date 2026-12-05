@@ -19,6 +19,9 @@
 :: Env overrides (mainly for tests):
 ::   CFD_SMALL_DELAY         seconds between retries (default 10)
 ::   CFD_WORKER_EXIT_DELAY   seconds to linger after the queue empties (default 5)
+::   CFD_ROUTE               auto | direct | <proxy url> | off (route measuring)
+::   CFD_PROBE_BYTES         bytes pulled per route while timing them
+::   CFD_PROBE_TIMEOUT       seconds one route probe may take
 :: ===================================================
 setlocal enabledelayedexpansion
 

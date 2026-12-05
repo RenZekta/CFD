@@ -12,6 +12,7 @@ Warning! Until the [issue](https://github.com/huggingface/huggingface_hub/issues
 - **Background download queue** — paste a second (or third, or tenth) `cfd` + `hf download` command while the first is still running. Each one queues up and starts automatically once the folder is free.
 - **Split models queue themselves** — add shard 1 of a split model (`name-00001-of-00004.gguf`) and shards 2-4 are queued behind it automatically. A command that is already downloading or waiting in the queue (for example a shard you added by hand) is skipped, so the queue never holds duplicates.
 - **Per-folder queues** — downloads to different folders run in parallel; only downloads *into the same folder* wait their turn (since `hf download` can only use one `.cache` at a time).
+- **Fastest route, picked for you** — before the first download to a host, the worker times the ways it can actually get there (direct, plus every proxy your environment mentions, plus the SOCKS5 spellings curl accepts) and keeps the fastest. A proxy setting curl cannot use — the classic bare `socks://`, which is SOCKS4 to curl and gets the connection reset by a SOCKS5 listener — is detected as unreachable instead of failing the download, and a route that starts delivering nothing is dropped so the next attempt measures again without it.
 - **Crash recovery** — if your PC crashes or the worker window gets closed mid-download, `cfd continue` / `cfd c` picks up right where it left off.
 - **Self-installing** — adds itself to your PATH, cleans up any old copies, and can uninstall itself just as easily.
 
@@ -106,6 +107,31 @@ Each queued item gets a retry budget per worker session:
 | `CFD_WORKER_EXIT_DELAY` | 5 | Seconds the worker lingers after the queue empties |
 | `CFD_TERMINAL` | auto | Which terminal program to open the worker in (Linux); `none` forces the detached/log mode |
 | `CFD_WORKER_MODE` | `window` | `window`, `background`, or `inline` (run the worker in the current process — used by the test suite) |
+| `CFD_ROUTE` | `auto` | `auto` measures the routes and takes the fastest; `direct` forces going without a proxy; a proxy URL (e.g. `socks5h://127.0.0.1:1080`) forces that one; `off` disables measuring and runs on your environment exactly as it is |
+| `CFD_PROBE_BYTES` | 4 MiB | How much of the file each route may pull while being timed |
+| `CFD_PROBE_TIMEOUT` | 15 | Seconds one route probe may take |
+
+## Which route the bytes take
+
+Before the first download to a host, the worker asks: how fast can each way of reaching that host actually deliver bytes? It pulls a few megabytes of the real file over every route it can see —
+
+- direct (no proxy),
+- each proxy `HTTPS_PROXY` / `ALL_PROXY` / `HTTP_PROXY` holds,
+- plus a `socks5h://` spelling of every `socks://` / `socks4://` / `socks5://` value, because curl reads a bare `socks://` as SOCKS4 and a SOCKS5-only proxy answers that with a reset, which is the single most common reason a `cfd` download dies with `curl: (97) Recv failure: Connection reset by peer` on a machine with a VPN client installed,
+
+— prints the table, and uses the winner:
+
+```
+[CFD] Measuring download routes to huggingface.co ...
+[CFD]   direct                           3.9 MB/s
+[CFD]   socks5h://127.0.0.1:18090        1.5 MB/s
+[CFD]   socks://127.0.0.1:18090          unreachable
+[CFD] Fastest: direct at 3.9 MB/s.
+```
+
+The winner is applied to the run, not to the queue: the command line curl gets gains `--noproxy '*'` or `--proxy <url>` (a flag beats an environment variable, which is what overrides a broken `ALL_PROXY`), and the child's environment gets the same choice, so `hf download` — which has no proxy flags of its own and reads the variables instead — follows the same path. Nothing you typed is rewritten, and `cfd status` still shows the command as you pasted it.
+
+The answer is cached per host, so the four shards of a model are measured once. A route that was fast and then stops delivering anything is eliminated, so the retry after it measures again without that route — which is also what saves a proxy curl can use but `huggingface_hub` cannot (a SOCKS proxy needs PySocks installed for it). Set `CFD_ROUTE=off` to switch the whole thing off.
 
 ## The lock, crashes, and `cfd continue`
 
@@ -188,7 +214,7 @@ Scenarios:
 
 Per-scenario artifacts (`observations.json` plus the downloaded files) sit in `Tests/<timestamp>/<scenario>/`; the `worker.log` and `server.log` for each scenario are written next to it rather than inside it, so the worker's own output cannot be misread as download progress. That `Tests/` folder is git-ignored.
 
-`parity_check.py` is a small helper that diffs every message the classic pure-batch `cfd.bat` (read from git `HEAD`) echoed against every `print()` in `cfd-core.py`, so the port can be checked for lost wording without running anything.
+Each scenario's worker starts with the machine's proxy variables removed and `CFD_ROUTE=off`, so the suite measures the queue and retry logic instead of whatever VPN client happens to be exporting `ALL_PROXY` on the box it runs on.
 
 ## License
 

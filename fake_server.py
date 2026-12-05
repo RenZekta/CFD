@@ -284,11 +284,32 @@ def write_queue(run_dir: Path, lines: list[str]) -> None:
             fh.write(line + "\n")
 
 
-def run_worker(cfd_path: Path, run_dir: Path, log_path: Path,
-               env_extra: dict | None = None, timeout: int = 900) -> tuple[int, float]:
+# The scenarios drive curl against a server on 127.0.0.1, so a proxy the
+# machine running them happens to export - which a VPN client does routinely -
+# would hijack every request, and the suite would then be measuring that proxy
+# instead of the retry logic. Route measuring is switched off for the same
+# reason: a probe is a real GET, and it would consume one of the failures a
+# scenario configured and inflate the request counts it asserts on. A scenario
+# that wants either sets it itself through env_extra.
+PROXY_VARS = ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+              "ALL_PROXY", "all_proxy", "FTP_PROXY", "ftp_proxy",
+              "NO_PROXY", "no_proxy")
+
+
+def child_env(env_extra: dict | None = None) -> dict:
+    """Environment every scenario's worker is started with."""
     env = os.environ.copy()
+    for name in PROXY_VARS:
+        env.pop(name, None)
+    env.setdefault("CFD_ROUTE", "off")
     if env_extra:
         env.update(env_extra)
+    return env
+
+
+def run_worker(cfd_path: Path, run_dir: Path, log_path: Path,
+               env_extra: dict | None = None, timeout: int = 900) -> tuple[int, float]:
+    env = child_env(env_extra)
 
     start = time.time()
     with log_path.open("w", encoding="utf-8", errors="replace") as log:
@@ -328,7 +349,7 @@ def run_cli(cfd_path: Path, run_dir: Path, args: list[str],
     CFD_WORKER_MODE=inline makes a spawned worker run in the same process,
     which keeps these tests deterministic (no real console window).
     """
-    env = os.environ.copy()
+    env = child_env()
     env["CFD_WORKER_MODE"] = "inline"
     env.setdefault("CFD_SMALL_DELAY", "0")
     env.setdefault("CFD_WORKER_EXIT_DELAY", "0")
