@@ -8,10 +8,6 @@ to this file. The launcher exists only because Windows PATH needs a .bat
 and Linux needs an executable shebang - the logic lives here, once, so the
 two platforms cannot drift apart.
 
-Behaviour mirrors the original cfd.bat exactly: the same .cfd.queue /
-.cfd.lock / .cfd.current files, the same [E:n] big-cycle bookkeeping, the
-same messages and the same exit codes.
-
 The lock file is a claim on the folder, not a liveness probe. It is only
 removed when the worker finishes normally or when the user runs
 `cfd continue`. Never delete .cfd.lock without flushing its deferred lines
@@ -78,8 +74,8 @@ def paths(wdir: str) -> tuple[Path, Path, Path]:
 
 
 def read_lines(path: Path) -> list[str]:
-    """Read a bookkeeping file, dropping blank lines like cmd's `for /f`
-    does, so a stray empty line never becomes a download."""
+    """Read a bookkeeping file, dropping blank lines so a stray empty line
+    never becomes a download."""
     if not path.exists():
         return []
     with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -517,7 +513,7 @@ def run_command(command: str, wdir: str, route: dict | None = None) -> int:
     """Run one download attempt and return its exit code.
 
     The command goes through the platform shell because cfd accepts
-    whatever the user pastes - the same contract the batch version had.
+    whatever the user pastes.
 
     The chosen route is applied to this run only, twice over: as curl flags,
     which beat the environment, and as the child's environment, because
@@ -608,8 +604,9 @@ def derive_target(command: str) -> str:
 def measure_disk(wdir: str, command: str) -> tuple[int, str]:
     """Return (bytes, target) for the file this command downloads.
 
-    Counted in Python, which is 64-bit everywhere - cmd's `set /a` and
-    `if ... gtr` cap at 2^31-1, so a 3.5 GB .part file compares wrong there.
+    Counted in Python, which is 64-bit everywhere: model files and their
+    partial downloads pass the 2 GiB mark routinely, so a progress check
+    must never compare a truncated byte count.
     """
     base = Path(wdir)
     target = derive_target(command)
@@ -735,8 +732,8 @@ def _spawn_background_worker(wdir: str, core: str) -> None:
 def spawn_worker(wdir: str) -> None:
     """Start the worker as a separate, user-visible process.
 
-    Windows: a new console window titled "CFD Worker", launched through
-    cfd.bat so the PATH entry and window title stay exactly as before.
+    Windows: a new console window, launched through cfd.bat because that
+    is where the window gets its "CFD Worker" title.
     Linux: a terminal window if one is available, otherwise a detached
     background process whose output lands in .cfd.log.
     """

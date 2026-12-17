@@ -575,7 +575,8 @@ def cmd_test(impl: Path | None = None) -> int:
             # attempt leaves new bytes on disk the retry counters reset
             # every time, so the item is never deferred: it takes 13
             # attempts (12 partial + 1 clean) and downloads fully.
-            # The old logic would have deferred it at attempt 10.
+            # If progress went unnoticed, this item would defer at
+            # attempt 10 and never finish.
             "05-progress-resets-retries",
             {"item1.bin": {"fail_count": 12, "partial_hits": 12,
                            "partial_bytes": 100}},
