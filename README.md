@@ -161,7 +161,7 @@ This removes the install folder from your `PATH` (Windows edits the user `PATH` 
 2. Appends it to a per-folder queue file (`.cfd.queue`)
 3. If no worker already owns that folder, claims it atomically (`.cfd.lock`) and spawns a **CFD Worker** window that processes the queue
 
-The worker pulls one command at a time from the queue, writes it to `.cfd.current` while it is running (so a crash leaves behind a record of exactly what was interrupted), runs it with `--local-dir` pointed at the target folder, and cleans up the `.cache` folder on success. When the queue is empty, it flushes deferred items back to the queue, deletes the lock, and closes itself.
+The worker pulls one command at a time from the queue, writes it to `.cfd.current` while it is running (so a crash leaves behind a record of exactly what was interrupted), runs it with `--local-dir` pointed at the target folder, and cleans up the `.cache` folder on success. When the queue is empty, it flushes deferred items back to the queue, deletes the queue file if nothing remains in it, deletes the lock, and closes itself.
 
 ## Testing
 
@@ -181,7 +181,7 @@ Endpoints:
 - `GET /state` — JSON snapshot of fail counts and the request log
 - `GET /reset` — clear state
 
-**Automated test suite** — runs eighteen scenarios end-to-end:
+**Automated test suite** — runs nineteen scenarios end-to-end:
 
 ```
 python fake_server.py --test
@@ -211,8 +211,11 @@ Scenarios:
 | `16-cli-later-shard-added-alone` | Folder claimed by a worker, URL of shard 2 of 4 | A shard other than the first is queued by itself |
 | `17-cli-shard-set-downloads-every-shard` | No worker, URL of shard 1 of 3 | One command downloads all three shards |
 | `18-cli-duplicate-still-starts-idle-queue` | Queue seeded with one item, no worker | Pasting that same command is skipped as a duplicate, yet the worker still starts and finishes the queue |
+| `19-cli-continue-clears-empty-leftover` | Queue file seeded empty, no worker | `cfd continue` finds nothing to resume and deletes the empty leftover file |
 
 Per-scenario artifacts (`observations.json` plus the downloaded files) sit in `Tests/<timestamp>/<scenario>/`; the `worker.log` and `server.log` for each scenario are written next to it rather than inside it, so the worker's own output cannot be misread as download progress. That `Tests/` folder is git-ignored.
+
+Worker-exit scenarios additionally assert that a queue file survives only while it still has lines in it: a worker that drains the queue deletes the file itself, so a finished folder never keeps an empty `.cfd.queue` behind.
 
 Each scenario's worker starts with the machine's proxy variables removed and `CFD_ROUTE=off`, so the suite measures the queue and retry logic instead of whatever VPN client happens to be exporting `ALL_PROXY` on the box it runs on.
 

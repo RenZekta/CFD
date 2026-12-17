@@ -698,11 +698,20 @@ def release_lock(wdir: str) -> None:
 
     Deferred items live on lock lines 2+; dropping the lock without flushing
     would silently lose downloads.
+
+    When nothing is left queued - not counting the lines just flushed back -
+    the queue file itself is deleted too, so a folder whose downloads all
+    finished keeps no bookkeeping behind. An empty .cfd.queue is just clutter
+    that makes a completed folder look unfinished. The queue goes before the
+    lock: an add that races in right now recreates the file and finds the
+    claim still held, rather than losing its line to this cleanup.
     """
     lock, queue, _current = paths(wdir)
     deferred = read_lines(lock)[1:]
     for line in deferred:
         append_line(queue, line)
+    if not read_lines(queue):
+        remove_file(queue)
     remove_file(lock)
 
 
@@ -998,6 +1007,10 @@ def cmd_continue() -> None:
     queue_lines = read_lines(queue)
 
     if not current_cmd and not queue_lines:
+        # A queue file that read back empty (the line after a killed
+        # session, say) is the same clutter a drained worker would have
+        # deleted; drop it while we are here.
+        remove_file(queue)
         print("[CFD] Nothing to continue - no saved queue or in-progress download found here.")
         return
 

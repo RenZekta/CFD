@@ -413,6 +413,7 @@ def run_scenario(cfd_path: Path, name: str, fail_counts: dict,
         "final_queue_contents": final_queue,
         "final_lock_contents": final_lock,
         "final_lock_exists": lock_file.exists(),
+        "final_queue_exists": queue_file.exists(),
         "downloaded_files": downloaded,
         "log_markers": analyze_log(log_path),
         "server_request_count": len(requests),
@@ -676,6 +677,11 @@ def cmd_test(impl: Path | None = None) -> int:
         if obs["final_lock_exists"]:
             ok = False
             print("    !! lock file still present at worker exit")
+        # A queue file is worth keeping only while it has lines in it:
+        # a drained worker must delete it, or the folder looks unfinished.
+        if obs["final_queue_exists"] and not obs["final_queue_contents"].strip():
+            ok = False
+            print("    !! empty queue file left behind at worker exit")
         print(f"  {'PASS' if ok else 'FAIL'}")
         if not ok:
             failures += 1
@@ -840,6 +846,16 @@ def cmd_test(impl: Path | None = None) -> int:
                 ["Queue is empty."],
             ],
         ),
+        (
+            # A queue file emptied by an interrupted session (no worker,
+            # no lines) is clutter; `cfd continue` has nothing to resume,
+            # so it must delete the file while saying so.
+            "19-cli-continue-clears-empty-leftover",
+            {},
+            {".cfd.queue": ""},
+            [["continue"]],
+            [["Nothing to continue"]],
+        ),
     ]
 
     for name, fail_counts, seed_files, steps, expects in cli_scenarios:
@@ -869,6 +885,13 @@ def cmd_test(impl: Path | None = None) -> int:
                 elif needle not in out:
                     ok = False
                     print(f"    !! missing expected output: {needle!r}")
+        # Same invariant as the worker scenarios: no empty .cfd.queue
+        # survives a CLI command that drains the queue.
+        queue_file = run_dir / ".cfd.queue"
+        if queue_file.exists() and not queue_file.read_text(
+                encoding="utf-8", errors="replace").strip():
+            ok = False
+            print("    !! empty queue file left behind")
         print(f"  {'PASS' if ok else 'FAIL'}")
         if not ok:
             failures += 1
@@ -883,6 +906,7 @@ def cmd_test(impl: Path | None = None) -> int:
                                      if (run_dir / ".cfd.queue").exists() else ""),
             "final_lock_contents": ((run_dir / ".cfd.lock").read_text(encoding="utf-8", errors="replace")
                                     if (run_dir / ".cfd.lock").exists() else ""),
+            "final_queue_exists": (run_dir / ".cfd.queue").exists(),
             "downloaded_files": sorted(
                 (p.name, p.stat().st_size) for p in run_dir.iterdir()
                 if p.is_file() and not p.name.startswith(".")
