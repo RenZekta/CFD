@@ -9,6 +9,34 @@
 # Run this once:  sh install.sh
 # ===================================================
 
+# A file manager running this script in a terminal window closes that
+# window the moment the script exits, so the messages - the errors most of
+# all - would flash by unreadable. install.bat ends every path with cmd's
+# `pause`; hold the window the same way, until one key is pressed. The
+# wait reads stdin only, because an attempt to open /dev/tty when the
+# device is dead aborts the script outright in POSIX shells; a script run
+# without a terminal on stdin has no window to keep, so it skips the wait
+# instead of blocking on input nobody can send.
+hold_window() {
+    [ -t 0 ] || return 0
+    echo
+    echo "Press any key to continue . . ."
+    if command -v stty >/dev/null 2>&1 &&
+       { saved=$(stty -g) || saved=$(stty -G); } 2>/dev/null &&
+       command -v dd >/dev/null 2>&1 &&
+       stty raw -echo 2>/dev/null; then
+        # One raw byte answers "any key" exactly like cmd's pause - no
+        # Enter needed; Ctrl+C counts as a key too. Settings go straight
+        # back to what they were before the window closes.
+        dd bs=1 count=1 >/dev/null 2>&1
+        stty "$saved" 2>/dev/null
+    else
+        # No raw-mode tools: keep the window on Enter instead.
+        read -r _ 2>/dev/null || true
+    fi
+}
+trap hold_window EXIT
+
 INSTALL_DIR="${CFD_INSTALL_DIR:-$HOME/.local/bin}"
 HERE="$(dirname "$0")"
 LAUNCHER="$HERE/cfd.sh"
