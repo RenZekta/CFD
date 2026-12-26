@@ -57,7 +57,7 @@ cfd hf download hf://prism-ml/Bonsai-27B-gguf/Bonsai-27B-Q1_0.gguf
 
 A **CFD Worker** window opens and starts downloading into your current folder. Your terminal is free immediately — `cd` into another folder or paste another `cfd` command right away.
 
-On Linux the worker opens in `tmux`, `gnome-terminal`, `konsole`, `alacritty`, `kitty`, `xfce4-terminal`, `mate-terminal` or `xterm`, whichever is installed. If none is available (SSH session, headless box), it runs detached and writes its output to `.cfd.log` in the download folder — read it with `cfd log` or `tail -f .cfd.log`. Force a choice with `CFD_TERMINAL=<command>`, or skip the window entirely with `CFD_WORKER_MODE=background`.
+On Linux the worker opens in a **real new terminal window**: `ptyxis`, `gnome-terminal`, `konsole`, `alacritty`, `kitty`, `foot`, `wezterm`, `ghostty`, `xfce4-terminal`, `mate-terminal`, `tilix`, `terminator` or `xterm`, whichever is installed (`GNOME Console` is deliberately not on the list - it refuses to run commands from the command line) — even when the shell cfd runs from knows nothing about the display server (SSH, web terminals): cfd finds the local graphical session through its runtime directory and opens the window there. If no terminal app is installed but a desktop session exists, install one (`sudo dnf install gnome-terminal`) — there is no other way to show a window. If the machine has no desktop session, or none can be reached (headless box, WSL), cfd says so out loud: inside tmux it opens the worker as a new window of your tmux session, otherwise as a detached `tmux` session (view it with `cfd watch`), and without `tmux` it writes output to `.cfd.log` — read it with `cfd log`. Force a choice with `CFD_TERMINAL=<command>`, or skip the window entirely with `CFD_WORKER_MODE=background`.
 
 If you paste another cfd download command **for the same folder** while one is already running, it is added to that folder's download queue:
 
@@ -76,7 +76,7 @@ cfd https://huggingface.co/org/Model-GGUF/resolve/main/Q4/Model-Q4-00001-of-0000
 
 Works the same for `hf download` commands (only the shard number in the command changes). Only shard 1 triggers this; adding any other shard queues just that one. Before anything is queued, each command is compared with the one downloading now and with everything queued or parked, and a match is skipped (`Already downloading, skipped` / `Already in the queue, skipped`). That keeps the queue free of duplicates when a shard is added by hand, and it never touches files already on disk.
 
-Once the current download finishes (and its temporary `.cache` folder is cleaned up), the worker automatically starts the next queued item — repeating until the queue is empty, at which point the worker window closes itself.
+Once the current download finishes (and its temporary `.cache` folder is cleaned up), the worker automatically starts the next queued item — repeating until the queue is empty, at which point the worker prints its final summary and **keeps its window open until you press a key**, so the log is readable whether everything finished or items ran out of retries. (`cfd continue` retries any deferred items with a fresh budget.)
 
 ## Retries and resumable downloads
 
@@ -94,9 +94,10 @@ Each queued item gets a retry budget per worker session:
 |---|---|---|
 | `cfd hf download <link>` | | Downloads to the current folder, or queues if a download is already running here |
 | `cfd status` | `cfd queue` | Shows whether a worker is active, what is currently downloading, and what is queued |
-| `cfd continue` | `cfd c` | Resumes downloads after a crash, or restarts a queue whose retry budget ran out |
+| `cfd continue` | `cfd c` | Resumes downloads after a crash, or restarts a queue whose retry budget ran out; refuses while a live worker of this folder still holds it |
 | `cfd clear` | | Wipes the pending queue for the current folder |
 | `cfd log` | | Shows the tail of `.cfd.log` (Linux background mode) |
+| `cfd watch` | `cfd attach` | Attaches to this folder's detached tmux worker screen |
 | `cfd uninstall` | | Removes `cfd` from PATH and deletes its installed files |
 
 ## Environment variables
@@ -104,7 +105,7 @@ Each queued item gets a retry budget per worker session:
 | Variable | Default | Meaning |
 |---|---|---|
 | `CFD_SMALL_DELAY` | 10 | Seconds between retries inside a cycle |
-| `CFD_WORKER_EXIT_DELAY` | 5 | Seconds the worker lingers after the queue empties |
+| `CFD_WORKER_EXIT_DELAY` | 5 | Seconds the worker lingers after the queue empties when it has no window to keep open (background/inline); a windowed worker waits for a keypress instead |
 | `CFD_TERMINAL` | auto | Which terminal program to open the worker in (Linux); `none` forces the detached/log mode |
 | `CFD_WORKER_MODE` | `window` | `window`, `background`, or `inline` (run the worker in the current process — used by the test suite) |
 | `CFD_ROUTE` | `auto` | `auto` measures the routes and takes the fastest; `direct` forces going without a proxy; a proxy URL (e.g. `socks5h://127.0.0.1:1080`) forces that one; `off` disables measuring and runs on your environment exactly as it is |

@@ -15,7 +15,8 @@ back to the queue - line 2+ of the lock IS the deferred list.
 
 Env overrides:
   CFD_SMALL_DELAY        seconds between retries (default 10)
-  CFD_WORKER_EXIT_DELAY  seconds to linger after the queue empties (default 5)
+  CFD_WORKER_EXIT_DELAY  seconds to linger after the queue empties when the
+                         worker has no window to keep open (default 5)
   CFD_TERMINAL           Linux only: command used to open the worker window
   CFD_WORKER_MODE        window | background | inline (default: window)
   CFD_ROUTE              auto | off | direct | <proxy url> (default: auto)
@@ -42,6 +43,7 @@ LOCK_NAME = ".cfd.lock"
 QUEUE_NAME = ".cfd.queue"
 CURRENT_NAME = ".cfd.current"
 LOG_NAME = ".cfd.log"
+TMUX_NAME = ".cfd.tmux"   # detached worker's tmux session, for `cfd watch`
 CACHE_NAME = ".cache"
 
 SMALL_RETRIES = 3
@@ -51,17 +53,38 @@ BIG_RETRIES = 3
 SHARD_RE = re.compile(r"-(\d{5})(-of-)(\d{5})(?=\.gguf)", re.IGNORECASE)
 MAX_SHARDS = 500
 
-# Terminals worth trying on Linux, in preference order. Each entry is
-# (program, argv prefix) where the prefix takes a single shell command.
+# Programs worth trying for the worker's own window on Linux, in
+# preference order. Each entry is (program, needs_display, argv). The
+# {wdir} token is replaced with the download folder and {pid} with the
+# spawning process' id; {command} is replaced with the quoted worker
+# command for the terminals that take it as one string (xfce4, mate) -
+# every other entry gets `sh -c <command>` appended after the argv.
+# tmux stays last because it needs no display server: it is the
+# fallback for SSH sessions, headless boxes and WSL, where a window is
+# impossible. The worker holds its own window open for a keypress, so
+# every route below keeps its log readable.
 TERMINALS = (
-    ("tmux", ["tmux", "new", "-d", "-s", "cfd-worker"]),
-    ("gnome-terminal", ["gnome-terminal", "--"]),
-    ("konsole", ["konsole", "-e"]),
-    ("alacritty", ["alacritty", "-e"]),
-    ("kitty", ["kitty", "--no-parent"]),
-    ("xfce4-terminal", ["xfce4-terminal", "-e"]),
-    ("mate-terminal", ["mate-terminal", "-e"]),
-    ("xterm", ["xterm", "-e"]),
+    # Ptyxis first: the GNOME Console fork by Hergert that does what
+    # Console never will - accepts a command from the CLI - and it is the
+    # look and feel GNOME users already have.
+    ("ptyxis", True,
+     ["ptyxis", "--new-window", "--working-directory", "{wdir}", "--"]),
+    ("gnome-terminal", True,
+     ["gnome-terminal", "--working-directory", "{wdir}", "--"]),
+    ("konsole", True, ["konsole", "--cd", "{wdir}", "-e"]),
+    ("alacritty", True, ["alacritty", "--working-directory", "{wdir}", "-e"]),
+    ("kitty", True, ["kitty", "--no-parent", "--working-directory", "{wdir}"]),
+    ("foot", True, ["foot", "--working-directory", "{wdir}", "--"]),
+    ("wezterm", True, ["wezterm", "start", "--cwd", "{wdir}", "--"]),
+    ("ghostty", True, ["ghostty", "--working-directory={wdir}", "--"]),
+    ("xfce4-terminal", True,
+     ["xfce4-terminal", "--working-directory={wdir}", "--command", "{command}"]),
+    ("mate-terminal", True,
+     ["mate-terminal", "--working-directory", "{wdir}", "-e", "{command}"]),
+    ("tilix", True, ["tilix", "--working-directory", "{wdir}", "-e", "{command}"]),
+    ("terminator", True, ["terminator", "--working-directory", "{wdir}", "-e", "{command}"]),
+    ("xterm", True, ["xterm", "-e"]),
+    ("tmux", False, ["tmux", "new-session", "-d", "-s", "cfd-worker-{pid}"]),
 )
 
 
@@ -712,6 +735,143 @@ def release_lock(wdir: str) -> None:
     remove_file(lock)
 
 
+def lock_worker_pid(wdir: str) -> int:
+    """The worker PID stamped in the lock header, 0 if absent or legacy."""
+    lines = read_lines(paths(wdir)[0])
+    if lines and lines[0].startswith("PID:"):
+        try:
+            return int(lines[0][4:])
+        except ValueError:
+            pass
+    return 0
+
+
+def pid_alive(pid: int) -> bool:
+    """Is this PID a running process right now?"""
+    if os.name == "nt":
+        # os.kill() on Windows would TERMINATE the process, not probe it,
+        # so query via the kernel API instead.
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if handle:
+            ctypes.windll.kernel32.CloseHandle(handle)
+            return True
+        return ctypes.windll.kernel32.GetLastError() == 5  # access denied: it exists
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def stamp_lock_pid(wdir: str) -> None:
+    """Make the claim carry the live worker's PID.
+
+    The claim says a folder is owned; the PID says who is still alive to
+    prove it. Without this a window-less worker looks like a crash, and
+    `cfd continue` would happily start a second worker - two curls then
+    append the same partial file from different offsets and corrupt it.
+    """
+    lock, _queue, _current = paths(wdir)
+    if not lock.exists():
+        return
+    lines = read_lines(lock)
+    header = "PID:{0}".format(os.getpid())
+    if lines:
+        lines[0] = header
+    else:
+        lines = [header]
+    write_lines(lock, lines)
+
+
+def _gui_available() -> bool:
+    """Can a real terminal window be opened on this machine right now?
+
+    The GUI terminals fail silently without a display server (gnome-terminal
+    in particular returns as if it had succeeded), so gate them on the
+    environment instead of discovering the miss after the worker is already
+    running invisibly. WSL often has a DISPLAY set that answers nothing -
+    no X server on the Windows side - which would hide the worker for good;
+    tmux and the log file are the honest choices there.
+    """
+    return _desktop_env() is not None
+
+
+def _desktop_env() -> "dict | None":
+    """Environment able to reach this machine's own desktop session.
+
+    A worker window must land on the monitor the user looks at, and the
+    shell cfd runs from may know nothing about the display server (SSH,
+    web terminals). So when the inherited environment is silent, aim
+    directly at the local graphical session: its runtime directory, its
+    session bus, and whichever display socket exists there (Wayland
+    first, then X11). None means this machine has no desktop session to
+    show anything in.
+    """
+    if "WSL_DISTRO_NAME" in os.environ or "WSLENV" in os.environ:
+        return None
+    env = dict(os.environ)
+    if env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"):
+        return env
+    if not hasattr(os, "getuid"):
+        return None
+    runtime = "/run/user/{0}".format(os.getuid())
+    if not os.path.exists(runtime + "/bus"):
+        return None
+    env["XDG_RUNTIME_DIR"] = runtime
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", "unix:path={0}/bus".format(runtime))
+    try:
+        waylands = sorted(p.name for p in Path(runtime).glob("wayland-*"))
+    except OSError:
+        waylands = []
+    if waylands:
+        env["WAYLAND_DISPLAY"] = waylands[0]
+    elif os.path.exists("/tmp/.X11-unix/X0"):
+        env["DISPLAY"] = ":0"
+    else:
+        return None
+    return env
+
+
+def hold_window() -> bool:
+    """Keep the worker's own window open until one key is pressed.
+
+    Without this the window dies with the very last log line: the console
+    closes and the tmux session is destroyed exactly when the log is worth
+    reading. Same deal as install.bat's `pause` and install.sh's
+    hold_window - one raw keypress, Enter not required. Returns False when
+    there is nobody to ask (no console on stdin - background mode, pipes,
+    the test suite), so the caller falls back to its timed linger.
+    """
+    if not sys.stdin or not sys.stdin.isatty():
+        return False
+    print()
+    print("Press any key to close this window . . .")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.getwch()
+        else:
+            import termios
+            import tty
+            fd = sys.stdin.fileno()
+            saved = termios.tcgetattr(fd)
+            try:
+                tty.setcbreak(fd)
+                sys.stdin.read(1)
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+    except Exception:
+        # A dead console or a Ctrl+C counts as the keypress; no second
+        # wait on a window the user was already done with.
+        pass
+    return True
+
+
 def _spawn_background_worker(wdir: str, core: str) -> None:
     """Detached worker: output goes to .cfd.log in the download folder."""
     log_path = Path(wdir) / LOG_NAME
@@ -720,6 +880,10 @@ def _spawn_background_worker(wdir: str, core: str) -> None:
     with log_path.open("w", encoding="utf-8", buffering=1) as log:
         subprocess.Popen(
             [sys.executable, core, "__worker__", wdir],
+            # stdin must not stay on the launching terminal: the worker
+            # would see a tty and wait for a keypress nobody can send,
+            # hanging instead of draining the queue into the log.
+            stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -734,8 +898,14 @@ def spawn_worker(wdir: str) -> None:
 
     Windows: a new console window, launched through cfd.bat because that
     is where the window gets its "CFD Worker" title.
-    Linux: a terminal window if one is available, otherwise a detached
-    background process whose output lands in .cfd.log.
+    Linux: a new terminal window from the first terminal emulator that is
+    both installed and reachable from this session; when no window can
+    exist (SSH, headless, WSL) tmux is the fallback, and without tmux a
+    detached background process writes its output to .cfd.log.
+
+    Every windowed route ends inside hold_window(), so the log stays on
+    screen until a key is pressed before the window can go away - on POSIX
+    through hold_window(), on Windows through cmd's appended `& pause`.
     """
     mode = os.environ.get("CFD_WORKER_MODE", "window")
     if mode == "inline":
@@ -747,51 +917,91 @@ def spawn_worker(wdir: str) -> None:
     if os.name == "nt":
         launcher = os.environ.get("CFD_LAUNCHER") or core
         if launcher.lower().endswith((".bat", ".cmd")):
-            cmd = ["cmd", "/c", launcher, "__worker__", wdir]
+            cmdline = 'cmd /c ""{0}" __worker__ "{1}" & pause"'.format(launcher, wdir)
         else:
-            cmd = [sys.executable, launcher, "__worker__", wdir]
+            cmdline = 'cmd /c ""{0}" "{1}" __worker__ "{2}" & pause"'.format(
+                sys.executable, launcher, wdir)
         try:
-            subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE)
+            subprocess.Popen(cmdline, creationflags=subprocess.CREATE_NEW_CONSOLE)
         except OSError:
             _spawn_background_worker(wdir, core)
         return
 
     forced = os.environ.get("CFD_TERMINAL")
-    candidates = [] if forced in ("none", "background", "log") else (
-        [(forced, [forced])] if forced else list(TERMINALS)
-    )
+    if forced in ("none", "background", "log"):
+        candidates = []
+    elif forced:
+        # A forced program is trusted: no display-server gate on it.
+        candidates = [(forced, False, [forced])]
+    else:
+        candidates = list(TERMINALS)
     script = '{0} "{1}" __worker__ "{2}"'.format(sys.executable, core, wdir)
+    gui_names = [name for name, gui, _t in TERMINALS if gui]
 
-    for name, prefix in candidates:
+    for name, gui, template in candidates:
         if not shutil.which(name):
             continue
+        if gui and not _gui_available():
+            continue
+        if name == "tmux" and os.environ.get("TMUX"):
+            # Handled after the list: inside tmux a new window beats a
+            # detached session, and a real terminal beats both.
+            continue
+        command = "sh -c " + shlex.quote(script)
+        # replace(), not format(): the download folder may contain braces.
+        argv = [token.replace("{wdir}", wdir)
+                    .replace("{pid}", str(os.getpid()))
+                    .replace("{command}", command)
+                for token in template]
+        if not template or template[-1] != "{command}":
+            argv += ["sh", "-c", script]
         try:
-            if name == "tmux":
-                subprocess.Popen(
-                    ["tmux", "new-session", "-d", "-s", "cfd-worker", script]
-                )
-                print("[CFD] Worker started in a detached tmux session 'cfd-worker'.")
-                print("[CFD] Watch it with:  tmux attach -t cfd-worker")
-            elif name == "gnome-terminal":
-                subprocess.Popen(
-                    prefix + ["--working-directory", wdir, "sh", "-c",
-                              script + "; read -p 'Done. Press Enter to close.'"]
-                )
-            elif name == "konsole":
-                subprocess.Popen(prefix + ["--cd", wdir, "-e", "sh", "-c",
-                                          script + "; read"])
-            elif name == "alacritty":
-                subprocess.Popen(prefix + ["--workdir", wdir, "-e", "sh", "-c",
-                                          script + "; read"])
-            elif name == "kitty":
-                subprocess.Popen(prefix + ["--working-directory", wdir,
-                                          "sh", "-c", script + "; read"])
-            else:
-                subprocess.Popen(prefix + ["sh", "-c", script + "; read"])
-            return
+            subprocess.Popen(argv, env=_desktop_env() if gui else None)
         except OSError:
             continue
+        if name == "tmux":
+            if _gui_available():
+                # A display exists but none of the window programs we know
+                # is installed - say so, otherwise the tmux fallback looks
+                # like a bug ("why no window on my desktop?").
+                print("[CFD] No known terminal window program found - falling back to tmux.")
+                print("[CFD] Tried: {0}.".format(", ".join(gui_names)))
+                print("[CFD] Point CFD_TERMINAL=<command> at your terminal to change this.")
+            # Unique session name: the session now outlives the downloads
+            # until a key is pressed in it, and a fixed name would make
+            # every next start fail with "session exists".
+            session = "cfd-worker-{0}".format(os.getpid())
+            print("[CFD] Worker started in a detached tmux session '{0}'.".format(session))
+            print("[CFD] Watch it with:  tmux attach -t {0}".format(session))
+            write_lines(Path(wdir) / TMUX_NAME, [session])
+            print("[CFD] Or run:  cfd watch")
+            print("[CFD] The session stays open until you press a key in it.")
+        else:
+            print("[CFD] Worker started in a new {0} window.".format(name))
+            print("[CFD] The window stays open until you press a key in it.")
+        return
 
+    # No terminal app could be opened. Inside tmux, a new window of the
+    # user's session still counts as "in front of them".
+    if os.environ.get("TMUX"):
+        try:
+            opened = subprocess.run(
+                ["tmux", "new-window", "-c", wdir, script],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            opened = None
+        if opened is not None and opened.returncode == 0:
+            print("[CFD] No terminal window program available - opened the")
+            print("[CFD] worker in a new tmux window of this session instead.")
+            print("[CFD] The window stays open until you press a key in it.")
+            return
+
+    # Nothing matched at all. Name the reason and the fix instead of
+    # silently detaching - a worker nobody can see looks like a lost download.
+    if _gui_available():
+        print("[CFD] No known terminal window program found (tried: {0}).".format(
+            ", ".join(gui_names)))
+        print("[CFD] Install one, or set CFD_TERMINAL=<command> for your terminal.")
     _spawn_background_worker(wdir, core)
 
 
@@ -817,7 +1027,7 @@ def parse_item(line: str) -> tuple[bool, int, str]:
     return False, 0, line
 
 
-def worker_loop(wdir: str) -> None:
+def worker_loop(wdir: str, hold: bool = False) -> None:
     wdir = os.path.abspath(wdir)
     lock, queue, current = paths(wdir)
 
@@ -828,6 +1038,7 @@ def worker_loop(wdir: str) -> None:
     # launcher created it atomically); create it when run directly.
     if not lock.exists():
         try_claim_folder(wdir)
+    stamp_lock_pid(wdir)
 
     print(SEP)
     print("CFD Worker")
@@ -927,11 +1138,32 @@ def worker_loop(wdir: str) -> None:
             print("[CFD] Requeued as [E:{0}]: {1}".format(new_cycle, next_cmd))
         remove_file(current)
 
+    # The deferred lines ride on the lock; count them before release flushes
+    # them back into the queue, so the closing words can tell the truth.
+    deferred = max(len(read_lines(lock)) - 1, 0)
     release_lock(wdir)
 
     print(SEP)
-    print("[CFD] Queue empty - all downloads for this folder are complete.")
+    if deferred:
+        print("[CFD] {0} item(s) ran out of retries for this session.".format(deferred))
+        print("[CFD] They are saved in the queue - run `cfd continue` in this")
+        print("[CFD] folder to try them again with a fresh retry budget.")
+    else:
+        print("[CFD] Queue empty - all downloads for this folder are complete.")
     print(SEP)
+
+    # A worker that owns its window stays open for a keypress so the log
+    # is readable; the timed linger is only what a windowless worker -
+    # background mode, inline runs - has left to show its final lines.
+    # Windows holds its console with the `& pause` cmd appends at spawn, so
+    # its worker never waits here. The tmux session file outlives the queue
+    # for exactly as long as the window does - a finished worker still on
+    # its keypress hold is worth `cfd watch`-ing into to read its log - and
+    # is retired as soon as that window is about to go away.
+    if hold and hold_window():
+        remove_file(Path(wdir) / TMUX_NAME)
+        return
+    remove_file(Path(wdir) / TMUX_NAME)
     if exit_delay > 0:
         time.sleep(exit_delay)
 
@@ -955,6 +1187,12 @@ def cmd_status() -> None:
 
     if lock.exists():
         print("[CFD] A download worker is active in this folder.")
+        pid = lock_worker_pid(wdir)
+        if pid and not pid_alive(pid):
+            print("[CFD] That worker (PID {0}) is gone - a stale lock remains.".format(pid))
+            print("[CFD] `cfd continue` will clear it and resume safely.")
+        if (Path(wdir) / TMUX_NAME).exists():
+            print("[CFD] Run `cfd watch` to view its screen.")
     else:
         print("[CFD] No active worker in this folder.")
 
@@ -997,6 +1235,15 @@ def cmd_continue() -> None:
     # session. Flush them back to the queue before clearing the claim, so
     # a fresh worker starts them again with a full retry budget.
     if lock.exists():
+        pid = lock_worker_pid(wdir)
+        if pid and pid_alive(pid):
+            # The worker is alive; it may simply have no window the user
+            # can see (its terminal lives on another machine). Stealing
+            # the claim here is how two curls race one partial file.
+            print("[CFD] A worker for this folder is still running (PID {0}).".format(pid))
+            print("[CFD] View its screen with `cfd watch`, or stop it there.")
+            print("[CFD] Refusing to start a second worker over the same files.")
+            return
         release_lock(wdir)
 
     current_lines = read_lines(current)
@@ -1020,6 +1267,41 @@ def cmd_continue() -> None:
         print("[CFD] Resuming queued downloads for this folder...")
 
     spawn_worker(wdir)
+
+
+def cmd_watch() -> None:
+    """Attach to this folder's detached tmux worker screen.
+
+    The user's own terminal may live on another machine (SSH/web terminal),
+    so returning to the worker must be one plain command, not a remembered
+    session name. A recorded but dead session means the worker already
+    finished; the stale file is cleaned up on the spot.
+    """
+    wdir = os.getcwd()
+    lines = read_lines(Path(wdir) / TMUX_NAME)
+    session = lines[0] if lines else ""
+    if not session:
+        # No record (worker started before this feature existed): if the
+        # server holds exactly one worker window, there is no doubt which
+        # one the user means; with several, refuse to guess.
+        try:
+            probe = subprocess.run(["tmux", "list-sessions", "-F", "#S"],
+                                   capture_output=True, text=True, timeout=5)
+            names = [n for n in probe.stdout.split() if n.startswith("cfd-worker-")]
+        except Exception:
+            names = []
+        if len(names) == 1:
+            session = names[0]
+    if session and subprocess.run(
+            ["tmux", "has-session", "-t", session],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        try:
+            os.execvp("tmux", ["tmux", "attach", "-t", session])
+        except OSError as exc:
+            print("[CFD] Could not attach: {0}".format(exc))
+            return
+    remove_file(Path(wdir) / TMUX_NAME)
+    print("[CFD] No live worker window recorded for this folder.")
 
 
 def cmd_log() -> None:
@@ -1106,6 +1388,7 @@ def usage() -> None:
     print("  cfd continue / c    - resume after a crash/interruption")
     print("  cfd clear           - wipe the pending queue here")
     print("  cfd log             - show the tail of the worker log (background mode)")
+    print("  cfd watch           - view this folder's worker screen (tmux worker)")
     print("  cfd uninstall       - remove cfd")
     print()
     print("Examples:")
@@ -1195,8 +1478,14 @@ def main(argv: list[str]) -> int:
     if first == "log":
         cmd_log()
         return 0
+    if first in ("watch", "attach"):
+        cmd_watch()
+        return 0
     if first == "__worker__":
-        worker_loop(argv[1] if len(argv) > 1 else os.getcwd())
+        # The python key-wait only holds where python's stdin really is the
+        # worker's window; Windows holds its console with `& pause` instead.
+        worker_loop(argv[1] if len(argv) > 1 else os.getcwd(),
+                    hold=os.name != "nt")
         return 0
 
     cmd_add(join_args(argv))

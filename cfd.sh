@@ -18,7 +18,8 @@
 #
 # Env overrides (mainly for tests):
 #   CFD_SMALL_DELAY         seconds between retries (default 10)
-#   CFD_WORKER_EXIT_DELAY   seconds to linger after the queue empties (default 5)
+#   CFD_WORKER_EXIT_DELAY   seconds to linger after the queue empties when
+#                           the worker has no window to keep open (default 5)
 #   CFD_TERMINAL            command used to open the worker in its own window
 #   CFD_WORKER_MODE         window | background | inline
 #   CFD_ROUTE               auto | direct | <proxy url> | off (route measuring)
